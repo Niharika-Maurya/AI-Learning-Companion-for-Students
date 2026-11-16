@@ -25,8 +25,14 @@ The AI Learning Companion for Students aims to enhance the educational experienc
 Team Members Details:
 
 S.No.| SIC ID| Name of Student/Member| Email ID for GitHub| Role in Project
+
 1| SIC202611910| Niharika Maurya| niharikareine@gmail.com| Team Leader
+
 2| SIC202611911| Aditi| aditisood753@gmail.com| Data Lead
+
 3| SIC202611992| Tanishka| tanishkrallot987@gmail.com| Model Builder
+
 4| SIC202611914| Bhumika| bhumikathakur7310@gmail.com| Research & Testing
+
 5| SIC202611904| Ayushi| ayushichaudhary809@gmail.com| Presentation & Demo
+
