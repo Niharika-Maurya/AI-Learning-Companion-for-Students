@@ -58,8 +58,9 @@ def ask_ai(prompt, as_json=False):
         config = {"response_mime_type": "application/json"} if as_json else None
         text = client.models.generate_content(model=MODEL, contents=prompt, config=config).text
         return json.loads(text) if as_json else text
-    except Exception:
-        st.error("The AI couldn't answer. Check that GEMINI_API_KEY is set, or wait a minute and try again.")
+    except Exception as e:
+        st.error("The AI couldn't answer. Reason:")
+        st.code(f"{type(e).__name__}: {e}"[:600], language=None)
         return None
 
 
@@ -159,6 +160,7 @@ section[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) * 
 .st-key-robotbox, .st-key-askbox {background: linear-gradient(135deg, __SOFT__, __CARD__); border: 3px solid #E9B12B; border-radius: 26px; padding: 18px; box-shadow: 0 10px 26px #087B8330;}
 .st-key-robotbox input, .st-key-askbox input {font-size: 18px; padding: 14px;}
 .stButton button:disabled {opacity: 0.5;}
+[data-testid="InputInstructions"] {display: none;}
 .hero {display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 20px; background: linear-gradient(135deg, __SOFT__, __CARD__); border: 1px solid __LINE__; border-radius: 28px; padding: clamp(20px, 5vw, 48px); margin: 12px 0; animation: up 0.7s ease;}
 .hero > div {flex: 1; min-width: 240px;}
 .hero .small {color: #087B83; font-weight: 700; letter-spacing: 1px; font-size: 13px;}
@@ -249,8 +251,14 @@ def save_name():
 
 def remove_notes():
     st.session_state.notes = ""
-    st.session_state.pop("summary", None)
+    st.session_state.pop("overview", None)
+    st.session_state.pop("overview_for", None)
     st.session_state.upload_key = st.session_state.get("upload_key", 0) + 1
+
+
+def show_notes():
+    st.session_state.page = "Study Tools"
+    st.session_state.tool_tab = "Notes Summary"
 
 
 with st.sidebar:
@@ -278,7 +286,16 @@ with st.sidebar:
     elif st.session_state.pop("had_file", False):
         st.session_state.notes = ""
     if st.session_state.notes.strip():
-        st.success("Notes ready")
+        if st.session_state.get("overview_for") != hash(st.session_state.notes):
+            with st.spinner("Reading your notes..."):
+                st.session_state.overview = ask_ai(
+                    "You are a friendly tutor. Do not greet or add an introduction. Using only these notes, write two sections. "
+                    "'### Summary': 5 to 8 short bullet points in simple words. "
+                    "'### Important topics': the key topics, most important first, each with a 1 or 2 line "
+                    "easy explanation.\n\nNotes:\n" + st.session_state.notes[:20000])
+            st.session_state.overview_for = hash(st.session_state.notes)
+        for view in ("Summary", "Important topics"):
+            st.button(view, on_click=show_notes, use_container_width=True)
         st.button("Remove notes", on_click=remove_notes)
     elif file:
         st.warning("No text found. Scanned PDFs don't work.")
@@ -327,18 +344,59 @@ document.getElementById("b").onclick = () => {
         components.html(page, height=40)
 
 
+NOTES_TASKS = {
+    "Explain my notes": "Explain these notes at a class 9 to graduation level. Go topic by topic in the same "
+                        "order, clearly and accurately, with an example where it helps. Finish with key points.",
+    "Summarise my notes": "Summarise these notes for quick revision with short headings and bullet points.",
+}
+TUTOR_STYLE = (
+    "You are an academic tutor for students from class 9 to graduation. "
+    "Give accurate, textbook-quality answers in clear, formal English with the correct technical terms. "
+    "Match the depth to the level of the question, or to the class or course the student mentions. "
+    "Never write in a childish way. No greetings, praise, emojis, chatty remarks or closing questions. "
+    "Start directly with the answer. Do not use childish analogies, and give an example only when "
+    "it is asked for or truly needed. Choose the structure from the content of this question: "
+    "a paragraph, points, steps, a table, a formula or code. Do not repeat a fixed template."
+)
+
+
+def answer_style(question):
+    q = question.lower().strip()
+    if re.search(r"\b(difference|differentiate|compare|vs|versus)\b", q):
+        return "Use a small comparison table, then say when to use each."
+    if re.search(r"\b(code|program)\b", q):
+        return "Give the code first, then explain the important lines."
+    if re.search(r"\b(solve|calculate)\b", q):
+        return "Show the working step by step, then the final answer."
+    if re.search(r"\b(advantages?|disadvantages?|limitations?|pros|cons)\b", q):
+        return "List only the points asked for, one line each."
+    if q.startswith("why"):
+        return "Explain the reason in a short, connected explanation without headings."
+    if q.startswith(("how do", "how to", "how can")):
+        return "Give clear numbered steps."
+    if q.startswith(("is ", "are ", "can ", "does ", "do ")):
+        return "Start with yes, no or it depends, then give the reason briefly."
+    if q.startswith(("what is", "what are", "define")):
+        return "Give a precise formal definition first, then only the key explanation this term needs."
+    return "Choose whatever length and layout suit this question best."
+
+
 def answer(question, use_notes):
     messages = st.session_state.messages
     follow_up = question.startswith("Explain your last answer")
-    recent = "\n".join(f"{m['role']}: {m['text']}" for m in messages[-6:])
-    prompt = (f"You are a tutor. Never greet, say hi or introduce yourself. Start directly with the answer. "
-              f"Give a complete answer in simple words that covers every part of the question, "
-              f"with these headings where they fit: Definition, Explanation, How it works, Types, "
-              f"Example, Advantages and limitations, Key points. Skip headings that don't apply. "
-              f"For a follow-up request, do what is asked.\n"
-              f"Conversation so far:\n{recent}\n\nQuestion: {question}")
+    if follow_up:
+        last = messages[-1]["text"] if messages else ""
+        prompt = f"{TUTOR_STYLE}\n\nYour last answer:\n{last}\n\nStudent's request: {question}"
+    else:
+        # Shorten earlier messages to plain text so their layout isn't copied
+        recent = "\n".join(f"{m['role']}: {' '.join(m['text'].split())[:300]}" for m in messages[-4:])
+        prompt = (f"{TUTOR_STYLE}\n{answer_style(question)}\n\n"
+                  f"Earlier chat (for context only):\n{recent}\n\nQuestion: {question}")
     found = []
-    if use_notes and not follow_up:
+    if question in NOTES_TASKS:
+        prompt = (f"{TUTOR_STYLE}\nUse only the information in these notes, apart from simple examples. "
+                  f"{NOTES_TASKS[question]}\n\nNotes:\n{st.session_state.notes[:20000]}")
+    elif use_notes and not follow_up:
         found = find_relevant(notes, question)
         prompt = (prompt + "\n\nUse only these notes. If the answer is not there, say so.\n" + "\n\n".join(found)
                   if found else None)
@@ -396,6 +454,10 @@ def tutor():
             typed = st.text_input("Ask your doubt", placeholder="Type your doubt here...")
             sent = st.form_submit_button("Ask Infi")
     typed = typed.strip() if sent else ""
+    if notes.strip():
+        for col, task in zip(st.columns(2), NOTES_TASKS):
+            if col.button(task, use_container_width=True):
+                picked = task
     a, b, c = st.columns(3)
     if messages and messages[-1]["text"] != NOT_FOUND:
         if a.button("Explain more simply", use_container_width=True):
@@ -408,7 +470,7 @@ def tutor():
 
     live = st.container()
     if not messages:
-        box("Hi! What are you stuck on today?")
+        box("Hi! I'm Infi. Ask me anything, even if it feels like a small doubt. We'll figure it out together.")
     for i in range(len(messages) - 2, -1, -2):
         for m in messages[i:i + 2]:
             with st.chat_message(m["role"]):
@@ -441,15 +503,17 @@ def valid_quiz(items):
 def arena():
     st.subheader("Quiz Arena")
     with st.form("quiz-form", border=False):
-        topic = st.text_input("Quiz topic", placeholder="For example: Python loops", key="quiz_topic")
+        topic = st.text_input("Quiz topic (optional with notes)", placeholder="For example: Python loops", key="quiz_topic")
         level = st.radio("Difficulty", ["Beginner", "Intermediate", "Advanced"], horizontal=True, key="quiz_level")
         from_notes = st.toggle("Make questions from my notes", value=bool(notes.strip()), disabled=not notes.strip())
         clicked = st.form_submit_button("Create quiz")
     auto = st.session_state.pop("autostart", False)
     if clicked:
         st.session_state.lesson = None
+    focus = "" if topic.strip() == "My notes" else topic.strip()
     if auto:
         st.session_state.lesson = None
+    if auto and focus:
         with st.spinner("Preparing your lesson..."):
             lesson = ask_ai(f"Teach the topic '{topic}' to a student in very simple language. "
                             "Do not greet or introduce yourself. Use these headings: Definition, "
@@ -457,19 +521,19 @@ def arena():
         if lesson:
             st.session_state.lesson = {"topic": topic.strip(), "text": lesson}
     if auto or clicked:
-        if not topic.strip():
-            st.warning("Type a topic first.")
+        if not focus and not from_notes:
+            st.warning("Type a topic or upload notes first.")
         else:
             source = "\nUse only these notes:\n" + notes[:20000] if from_notes else ""
             with st.spinner("Creating your quiz..."):
                 items = ask_ai(
-                    f"Make 5 {level} level multiple choice questions on {topic}. Return a JSON list. "
+                    f"Make 5 {level} level multiple choice questions on {focus or 'the main points of these notes'}. Return a JSON list. "
                     'Each item: {"question": "...", "options": ["...", "...", "...", "..."], "answer": 0, '
                     '"explanation": "one short line"} where answer is the position of the correct option, '
                     "starting from 0." + source, as_json=True)
             if valid_quiz(items):
                 st.session_state.round += 1
-                st.session_state.quiz = {"topic": topic.strip(), "items": items}
+                st.session_state.quiz = {"topic": focus or "My notes", "items": items}
                 st.session_state.result = None
             elif items is not None:
                 st.error("The quiz came out wrong. Please try again.")
@@ -577,8 +641,10 @@ def focus_timer():
 def flashcards():
     s = st.session_state
     st.write("Upload notes in the sidebar, or type a topic.")
-    topic = st.text_input("Flashcard topic (optional if notes are uploaded)")
-    if st.button("Generate flashcards"):
+    with st.form("flashcard-form", border=False):
+        topic = st.text_input("Flashcard topic (optional if notes are uploaded)")
+        clicked = st.form_submit_button("Generate flashcards")
+    if clicked:
         if not topic.strip() and not notes.strip():
             st.warning("Type a topic or upload notes first.")
         else:
@@ -651,20 +717,19 @@ def summary():
     if not notes.strip():
         box(f"{icon('chat')}<br>Upload notes in the sidebar to get a summary.")
         return
-    if st.button("Summarise my notes"):
-        with st.spinner("Reading your notes..."):
-            text = ask_ai("Summarise these notes for a student as short headings and bullet points:\n"
-                          + notes[:20000])
-        if text:
-            st.session_state.summary = text
-            log("Summarised notes")
-    if st.session_state.get("summary"):
-        st.markdown(st.session_state.summary)
+    if len(notes) > 20000:
+        st.info("Your notes are long, so this covers only the first part.")
+    if st.session_state.get("overview"):
+        st.markdown(st.session_state.overview)
+    elif st.button("Try again"):
+        st.session_state.pop("overview_for", None)
+        st.rerun()
 
 
 def tools():
     st.subheader("Study Tools")
-    timer_tab, card_tab, plan_tab, sum_tab = st.tabs(["Focus Zone", "Flashcards", "Study Planner", "Notes Summary"])
+    timer_tab, card_tab, plan_tab, sum_tab = st.tabs(
+        ["Focus Zone", "Flashcards", "Study Planner", "Notes Summary"], key="tool_tab", on_change="rerun")
     with timer_tab:
         focus_timer()
     with card_tab:
