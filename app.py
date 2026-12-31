@@ -1,5 +1,6 @@
 import base64
 import html
+import io
 import json
 import random
 import re
@@ -9,7 +10,8 @@ from datetime import date, datetime, timedelta, timezone
 import streamlit as st
 import streamlit.components.v1 as components
 from google import genai
-from pypdf import PdfReader
+from google.genai import types
+from pypdf import PdfReader, PdfWriter
 
 MODEL = "gemini-3.5-flash-lite"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -37,11 +39,41 @@ def words(text):
     return set(re.findall(r"\w+", text.lower())) - STOP
 
 
+MAX_NOTES = 500000  # characters sent to the AI
+
+
+@st.cache_data(show_spinner="Reading scanned pages...", max_entries=3)
+def scan_pdf(data):
+    client = genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+    pages = PdfReader(io.BytesIO(data)).pages
+    text = []
+    for start in range(0, len(pages), 10):
+        part = PdfWriter()
+        for page in pages[start:start + 10]:
+            part.add_page(page)
+        buffer = io.BytesIO()
+        part.write(buffer)
+        reply = client.models.generate_content(model=MODEL, contents=[
+            types.Part.from_bytes(data=buffer.getvalue(), mime_type="application/pdf"),
+            "Write out all the text in these pages, including handwriting. Output only that text."])
+        text.append(reply.text or "")
+    return " ".join(text)
+
+
 def read_notes(file):
     file.seek(0)
-    if file.name.lower().endswith(".pdf"):
-        return " ".join(page.extract_text() or "" for page in PdfReader(file).pages)
-    return file.read().decode("utf-8", errors="ignore")
+    if not file.name.lower().endswith(".pdf"):
+        return file.read().decode("utf-8", errors="ignore")
+    data = file.read()
+    pages = PdfReader(io.BytesIO(data)).pages
+    text = " ".join(page.extract_text() or "" for page in pages)
+    if len(text.strip()) >= 50 * len(pages):
+        return text
+    try:
+        return scan_pdf(data)
+    except Exception as e:
+        st.error(f"Couldn't read the scanned pages: {type(e).__name__}: {e}"[:400])
+        return text
 
 
 def find_relevant(notes, question):
@@ -292,7 +324,7 @@ with st.sidebar:
                     "You are a friendly tutor. Do not greet or add an introduction. Using only these notes, write two sections. "
                     "'### Summary': 5 to 8 short bullet points in simple words. "
                     "'### Important topics': the key topics, most important first, each with a 1 or 2 line "
-                    "easy explanation.\n\nNotes:\n" + st.session_state.notes[:20000])
+                    "easy explanation.\n\nNotes:\n" + st.session_state.notes[:MAX_NOTES])
             st.session_state.overview_for = hash(st.session_state.notes)
         for view in ("Summary", "Important topics"):
             st.button(view, on_click=show_notes, use_container_width=True)
@@ -345,15 +377,15 @@ document.getElementById("b").onclick = () => {
 
 
 NOTES_TASKS = {
-    "Explain my notes": "Explain these notes at a class 9 to graduation level. Go topic by topic in the same "
+    "Explain my notes": "Explain these notes at the level of the notes. Go topic by topic in the same "
                         "order, clearly and accurately, with an example where it helps. Finish with key points.",
     "Summarise my notes": "Summarise these notes for quick revision with short headings and bullet points.",
 }
 TUTOR_STYLE = (
-    "You are an academic tutor for students from class 9 to graduation. "
+    "You are an academic tutor for students at every level, from LKG (kindergarten) to master's degree. "
     "Give accurate, textbook-quality answers in clear, formal English with the correct technical terms. "
     "Match the depth to the level of the question, or to the class or course the student mentions. "
-    "Never write in a childish way. No greetings, praise, emojis, chatty remarks or closing questions. "
+    "For LKG and primary classes use very simple words; otherwise never write in a childish way. No greetings, praise, emojis, chatty remarks or closing questions. "
     "Start directly with the answer. Do not use childish analogies, and give an example only when "
     "it is asked for or truly needed. Choose the structure from the content of this question: "
     "a paragraph, points, steps, a table, a formula or code. Do not repeat a fixed template."
@@ -395,7 +427,7 @@ def answer(question, use_notes):
     found = []
     if question in NOTES_TASKS:
         prompt = (f"{TUTOR_STYLE}\nUse only the information in these notes, apart from simple examples. "
-                  f"{NOTES_TASKS[question]}\n\nNotes:\n{st.session_state.notes[:20000]}")
+                  f"{NOTES_TASKS[question]}\n\nNotes:\n{st.session_state.notes[:MAX_NOTES]}")
     elif use_notes and not follow_up:
         found = find_relevant(notes, question)
         prompt = (prompt + "\n\nUse only these notes. If the answer is not there, say so.\n" + "\n\n".join(found)
@@ -408,11 +440,29 @@ def answer(question, use_notes):
     return reply
 
 
-def send_from_home():
-    text = st.session_state.home_q.strip()
-    if text:
-        st.session_state.pending = text
+def send_question(key):
+    sent = st.session_state[key]
+    if sent.audio:
+        # A recording is only turned into text, so it can be edited before asking
+        said = ask_ai([types.Part.from_bytes(data=sent.audio.getvalue(), mime_type="audio/wav"),
+                       "Write down the question spoken in this recording. Output only the question. "
+                       "If no speech is heard, output nothing."])
+        if said is not None:
+            st.session_state[f"{key}_draft"] = f"{sent.text} {said.strip()}".strip()
+            if not st.session_state[f"{key}_draft"]:
+                st.warning("I couldn't hear a question. Please record again.")
+    elif sent.text.strip():
+        st.session_state.pending = sent.text.strip()
         st.session_state.page = "AI Tutor"
+
+
+def ask_box(key):
+    draft = st.session_state.pop(f"{key}_draft", None)
+    if draft:
+        st.session_state[key] = draft
+    st.chat_input("Type your doubt, or tap the mic and speak", accept_audio=True,
+                  key=key, on_submit=send_question, args=(key,))
+    st.caption("Voice: tap the mic, speak, press Enter to stop. Check the text, then press Enter to ask.")
 
 
 def home():
@@ -422,9 +472,7 @@ def home():
         a.markdown(svg(ROBOT, "0 0 200 200", 190, "art"), unsafe_allow_html=True)
         with b:
             st.markdown(f"### Hi {name}! I'm Infi, your AI tutor.")
-            with st.form("home-ask", clear_on_submit=True, border=False):
-                st.text_input("Your question", key="home_q", placeholder="Type your doubt here...")
-                st.form_submit_button("Ask Infi", on_click=send_from_home)
+            ask_box("home_q")
     st.markdown(
         '<div class="hero"><div><div class="small">YOUR PERSONAL AI LEARNING COMPANION</div>'
         '<div class="big">Learn Smarter.<br>Grow Faster.</div>'
@@ -447,13 +495,10 @@ def tutor():
     st.subheader("AI Tutor")
     messages = st.session_state.messages
     use_notes = st.toggle("Answer from my notes", value=bool(notes.strip()), disabled=not notes.strip())
+    with st.container(key="askbox"):
+        ask_box("tutor_ask")
     picked = st.session_state.pending
     st.session_state.pending = None
-    with st.container(key="askbox"):
-        with st.form("tutor-ask", clear_on_submit=True, border=False):
-            typed = st.text_input("Ask your doubt", placeholder="Type your doubt here...")
-            sent = st.form_submit_button("Ask Infi")
-    typed = typed.strip() if sent else ""
     if notes.strip():
         for col, task in zip(st.columns(2), NOTES_TASKS):
             if col.button(task, use_container_width=True):
@@ -482,7 +527,7 @@ def tutor():
                         for n, passage in enumerate(m["source"], 1):
                             box(f"<b>Passage {n}</b><br>{safe(passage)}")
 
-    question = typed or picked
+    question = picked
     if not question:
         return
     with live:
@@ -524,7 +569,7 @@ def arena():
         if not focus and not from_notes:
             st.warning("Type a topic or upload notes first.")
         else:
-            source = "\nUse only these notes:\n" + notes[:20000] if from_notes else ""
+            source = "\nUse only these notes:\n" + notes[:MAX_NOTES] if from_notes else ""
             with st.spinner("Creating your quiz..."):
                 items = ask_ai(
                     f"Make 5 {level} level multiple choice questions on {focus or 'the main points of these notes'}. Return a JSON list. "
@@ -648,7 +693,7 @@ def flashcards():
         if not topic.strip() and not notes.strip():
             st.warning("Type a topic or upload notes first.")
         else:
-            source = "\nUse only these notes:\n" + notes[:20000] if notes.strip() else ""
+            source = "\nUse only these notes:\n" + notes[:MAX_NOTES] if notes.strip() else ""
             with st.spinner("Making cards..."):
                 items = ask_ai(f"Make 8 study flashcards on {topic or 'these notes'}. Return a JSON list of "
                                '{"front": "question", "back": "short answer"}.' + source, as_json=True)
@@ -717,7 +762,7 @@ def summary():
     if not notes.strip():
         box(f"{icon('chat')}<br>Upload notes in the sidebar to get a summary.")
         return
-    if len(notes) > 20000:
+    if len(notes) > MAX_NOTES:
         st.info("Your notes are long, so this covers only the first part.")
     if st.session_state.get("overview"):
         st.markdown(st.session_state.overview)
