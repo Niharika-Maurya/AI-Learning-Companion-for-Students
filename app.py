@@ -236,6 +236,10 @@ DARK_CSS = """
 [data-testid="stExpander"] details, [data-testid="stExpander"] summary {background: #143136 !important;}
 [data-testid="stExpander"] summary:hover {background: #1D4248 !important;}
 [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {background: #143136;}
+[data-testid="stChatInput"] > div {border: 1px solid #6FD3D9 !important;}
+[data-testid="stChatInput"] button {color: #FFFFFF !important; background: #087B83 !important; opacity: 1 !important;}
+[data-testid="stChatInput"] button svg {color: #FFFFFF !important;}
+[data-testid="stChatInput"] canvas {filter: brightness(0) invert(1);}
 </style>
 """
 if dark:
